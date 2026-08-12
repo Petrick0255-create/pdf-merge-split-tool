@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: pdf-merge-split-tool
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npx vinext build
+    startCommand: npx vinext start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 22.13.0
