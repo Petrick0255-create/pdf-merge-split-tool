@@ -2,7 +2,8 @@
 
 import { useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
-import { PDFDocument } from "pdf-lib";
+import { degrees, PDFDocument } from "pdf-lib";
+import PdfPageEditor, { type PdfPagePlan } from "./PdfPageEditor";
 
 type Mode = "merge" | "split" | "image";
 type PdfItem = { id: string; file: File; pages: number };
@@ -68,8 +69,10 @@ function parseRanges(text: string, pageCount: number): PageRange[] {
 export default function Home() {
   const [mode, setMode] = useState<Mode>("merge");
   const [mergeFiles, setMergeFiles] = useState<PdfItem[]>([]);
+  const [mergePlan, setMergePlan] = useState<PdfPagePlan[] | null>(null);
   const [mergeName, setMergeName] = useState("합본");
   const [splitFile, setSplitFile] = useState<PdfItem | null>(null);
+  const [splitPlan, setSplitPlan] = useState<PdfPagePlan[] | null>(null);
   const [splitName, setSplitName] = useState("");
   const [imageFiles, setImageFiles] = useState<PdfItem[]>([]);
   const [imageDpi, setImageDpi] = useState(300);
@@ -88,8 +91,8 @@ export default function Home() {
 
   const parsedRanges = useMemo(() => {
     if (!splitFile) return [];
-    try { return parseRanges(rangeText, splitFile.pages); } catch { return []; }
-  }, [rangeText, splitFile]);
+    try { return parseRanges(rangeText, splitPlan?.length ?? splitFile.pages); } catch { return []; }
+  }, [rangeText, splitFile, splitPlan]);
 
   async function addMergeFiles(files: FileList | File[]) {
     const selected = Array.from(files).filter((file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"));
@@ -103,6 +106,7 @@ export default function Home() {
         pages: await readPageCount(file),
       })));
       setMergeFiles((current) => [...current, ...additions]);
+      setMergePlan(null);
       setNotice(`${additions.length}개 파일을 추가했습니다.`);
     } catch {
       setNotice("열 수 없는 PDF가 있습니다. 암호 설정 또는 파일 손상 여부를 확인해 주세요.");
@@ -117,6 +121,7 @@ export default function Home() {
     try {
       const pages = await readPageCount(file);
       setSplitFile({ id: crypto.randomUUID(), file, pages });
+      setSplitPlan(null);
       setSplitName(file.name.replace(/\.pdf$/i, ""));
       setRangeText(pages > 4 ? "1~4 / 5~" : `1~${pages}`);
       setNotice(`전체 ${pages}페이지입니다.`);
@@ -187,16 +192,29 @@ export default function Home() {
     setDraggedId(null);
   }
 
+  function updateSplitPlan(plan: PdfPagePlan[] | null) {
+    const previousLength = splitPlan?.length ?? splitFile?.pages ?? 0;
+    const nextLength = plan?.length ?? splitFile?.pages ?? 0;
+    setSplitPlan(plan);
+    if (nextLength > 0 && nextLength !== previousLength) setRangeText(nextLength > 4 ? "1~4 / 5~" : `1~${nextLength}`);
+  }
+
   async function mergePdfs() {
     if (mergeFiles.length < 2) return setNotice("합칠 PDF를 두 개 이상 추가해 주세요.");
+    if (mergePlan && mergePlan.length === 0) return setNotice("저장할 페이지가 없습니다. 페이지 편집을 초기화해 주세요.");
     setBusy(true);
     setNotice("PDF를 순서대로 합치고 있습니다…");
     try {
       const output = await PDFDocument.create();
-      for (const item of mergeFiles) {
-        const source = await PDFDocument.load(await item.file.arrayBuffer());
-        const pages = await output.copyPages(source, source.getPageIndices());
-        pages.forEach((page) => output.addPage(page));
+      const sources = new Map<string, PDFDocument>();
+      for (const item of mergeFiles) sources.set(item.id, await PDFDocument.load(await item.file.arrayBuffer()));
+      const plan = mergePlan ?? mergeFiles.flatMap((item) => Array.from({ length: item.pages }, (_, pageIndex) => ({ fileId: item.id, pageIndex, rotation: 0 })));
+      for (const item of plan) {
+        const source = sources.get(item.fileId);
+        if (!source) continue;
+        const [page] = await output.copyPages(source, [item.pageIndex]);
+        if (item.rotation) page.setRotation(degrees((page.getRotation().angle + item.rotation) % 360));
+        output.addPage(page);
       }
       output.setTitle(cleanFileName(mergeName, "합본"));
       output.setProducer("PDF 분할·합본 제작기");
@@ -211,8 +229,9 @@ export default function Home() {
 
   async function splitPdf() {
     if (!splitFile) return setNotice("분할할 PDF를 먼저 선택해 주세요.");
+    if (splitPlan && splitPlan.length === 0) return setNotice("저장할 페이지가 없습니다. 페이지 편집을 초기화해 주세요.");
     let ranges: PageRange[];
-    try { ranges = parseRanges(rangeText, splitFile.pages); }
+    try { ranges = parseRanges(rangeText, splitPlan?.length ?? splitFile.pages); }
     catch (error) { return setNotice(error instanceof Error ? error.message : "페이지 범위를 확인해 주세요."); }
     setBusy(true);
     setNotice("범위별 PDF를 만들고 있습니다…");
@@ -220,12 +239,15 @@ export default function Home() {
       const source = await PDFDocument.load(await splitFile.file.arrayBuffer());
       const zip = new JSZip();
       const base = cleanFileName(splitName, splitFile.file.name.replace(/\.pdf$/i, ""));
+      const plan = splitPlan ?? Array.from({ length: splitFile.pages }, (_, pageIndex) => ({ fileId: splitFile.id, pageIndex, rotation: 0 }));
       for (let i = 0; i < ranges.length; i += 1) {
         const { start, end } = ranges[i];
         const output = await PDFDocument.create();
-        const indexes = Array.from({ length: end - start + 1 }, (_, n) => start - 1 + n);
-        const pages = await output.copyPages(source, indexes);
-        pages.forEach((page) => output.addPage(page));
+        for (const item of plan.slice(start - 1, end)) {
+          const [page] = await output.copyPages(source, [item.pageIndex]);
+          if (item.rotation) page.setRotation(degrees((page.getRotation().angle + item.rotation) % 360));
+          output.addPage(page);
+        }
         const bytes = await output.save();
         zip.file(`${base}-${i + 1}회_${start}-${end}.pdf`, bytes);
       }
@@ -355,12 +377,13 @@ export default function Home() {
           {mode === "merge" && mergeFiles.length > 0 && <div className="file-list" aria-label="합칠 파일 순서">
             {mergeFiles.map((item, index) => <div className="file-row" key={item.id} draggable onDragStart={() => setDraggedId(item.id)} onDragOver={(e) => e.preventDefault()} onDrop={() => dropReorder(item.id)}>
               <span className="drag-handle" aria-hidden="true">⠿</span><span className="pdf-chip">PDF</span><span className="file-info"><b>{item.file.name}</b><small>{item.pages}페이지 · {formatBytes(item.file.size)}</small></span>
-              <span className="order-buttons"><button onClick={() => moveFile(index, -1)} disabled={index === 0} aria-label="위로 이동">↑</button><button onClick={() => moveFile(index, 1)} disabled={index === mergeFiles.length - 1} aria-label="아래로 이동">↓</button><button className="remove" onClick={() => setMergeFiles((files) => files.filter((file) => file.id !== item.id))} aria-label="파일 삭제">×</button></span>
+              <span className="order-buttons"><button onClick={() => moveFile(index, -1)} disabled={index === 0} aria-label="위로 이동">↑</button><button onClick={() => moveFile(index, 1)} disabled={index === mergeFiles.length - 1} aria-label="아래로 이동">↓</button><button className="remove" onClick={() => { setMergeFiles((files) => files.filter((file) => file.id !== item.id)); setMergePlan(null); }} aria-label="파일 삭제">×</button></span>
             </div>)}
             <button className="text-button" onClick={() => mergeInput.current?.click()}>＋ PDF 더 추가</button>
+            <PdfPageEditor sources={mergeFiles} onChange={setMergePlan} onStatus={setNotice} />
           </div>}
 
-          {mode === "split" && splitFile && <div className="selected-file"><span className="pdf-chip">PDF</span><span className="file-info"><b>{splitFile.file.name}</b><small>{formatBytes(splitFile.file.size)}</small></span><strong>전체 {splitFile.pages}페이지</strong><button className="remove-file" onClick={() => { setSplitFile(null); setNotice(""); }} aria-label="파일 삭제">×</button></div>}
+          {mode === "split" && splitFile && <><div className="selected-file"><span className="pdf-chip">PDF</span><span className="file-info"><b>{splitFile.file.name}</b><small>{formatBytes(splitFile.file.size)}</small></span><strong>전체 {splitPlan?.length ?? splitFile.pages}페이지</strong><button className="remove-file" onClick={() => { setSplitFile(null); setSplitPlan(null); setNotice(""); }} aria-label="파일 삭제">×</button></div><PdfPageEditor sources={[splitFile]} onChange={updateSplitPlan} onStatus={setNotice} /></>}
 
           {mode === "image" && imageDirection === "pdfToPng" && imageFiles.length > 0 && <div className="file-list">{imageFiles.map((item) => <div className="file-row" key={item.id}><span className="pdf-chip">PDF</span><span className="file-info"><b>{item.file.name}</b><small>{item.pages}페이지 · {formatBytes(item.file.size)}</small></span><button className="remove-file" onClick={() => setImageFiles((files) => files.filter((file) => file.id !== item.id))} aria-label="파일 삭제">×</button></div>)}<button className="text-button" onClick={() => imageInput.current?.click()}>＋ PDF 더 추가</button></div>}
 
@@ -375,7 +398,7 @@ export default function Home() {
             <label className="field-label compact">저장 파일 기본 이름<div className="input-suffix"><input value={splitName} onChange={(e) => setSplitName(e.target.value)} placeholder="원본 파일 이름" /><span>-1회…</span></div></label>
           </> : imageDirection === "pdfToPng" ? <label className="field-label">출력 해상도<select className="select-input" value={imageDpi} onChange={(e) => setImageDpi(Number(e.target.value))}><option value={150}>150 DPI · 빠름</option><option value={200}>200 DPI · 보통</option><option value={300}>300 DPI · 선명함</option></select><small className="select-help">300 DPI는 선명하지만 페이지가 많으면 변환 시간이 길고 ZIP 용량이 커집니다.</small></label> : <><label className="field-label">PDF 파일 이름<div className="input-suffix"><input value={pngPdfName} onChange={(e) => setPngPdfName(e.target.value)} placeholder="예: 이미지_합본" /><span>.pdf</span></div></label><p className="field-help">각 PNG를 A4 한 페이지에 맞추며, 가로 이미지는 자동으로 가로 방향 페이지에 배치합니다.</p></>}
 
-          <button className="primary-action" disabled={busy || (mode === "merge" ? mergeFiles.length < 2 : mode === "split" ? !splitFile : imageDirection === "pdfToPng" ? imageFiles.length === 0 : pngFiles.length === 0)} onClick={() => void (mode === "merge" ? mergePdfs() : mode === "split" ? splitPdf() : imageDirection === "pdfToPng" ? convertToPng() : convertPngToPdf())}>{busy ? "처리 중…" : mode === "merge" ? "PDF 합쳐서 저장" : mode === "split" ? "분할 PDF ZIP 저장" : imageDirection === "pdfToPng" ? "PNG ZIP 저장" : "PDF로 저장"}<span>→</span></button>
+          <button className="primary-action" disabled={busy || (mode === "merge" ? mergeFiles.length < 2 || mergePlan?.length === 0 : mode === "split" ? !splitFile || splitPlan?.length === 0 : imageDirection === "pdfToPng" ? imageFiles.length === 0 : pngFiles.length === 0)} onClick={() => void (mode === "merge" ? mergePdfs() : mode === "split" ? splitPdf() : imageDirection === "pdfToPng" ? convertToPng() : convertPngToPdf())}>{busy ? "처리 중…" : mode === "merge" ? "PDF 합쳐서 저장" : mode === "split" ? "분할 PDF ZIP 저장" : imageDirection === "pdfToPng" ? "PNG ZIP 저장" : "PDF로 저장"}<span>→</span></button>
           <div className={`notice ${notice ? "show" : ""}`} aria-live="polite">{notice || "준비"}</div>
         </div>
       </section>
